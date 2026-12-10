@@ -1439,8 +1439,16 @@ fn x86_core_access(
             op,
             element_bits,
             repeat,
+            address_bits,
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            let Some((src, dst, count, acc)) = crate::ir::x86_string_registers(*address_bits)
+            else {
+                return Err(SsaIssue::SourceSchema);
+            };
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || *element_bits > *address_bits
+                || !repeat.valid_for(*op)
+            {
                 return Err(SsaIssue::SourceSchema);
             }
             let mut writes = Vec::with_capacity(5);
@@ -1456,18 +1464,18 @@ fn x86_core_access(
             }
             access.reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", access);
+                update(src, access);
             }
             if op.reads_destination_index() {
-                update("rdi", access);
+                update(dst, access);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", access);
+                update(count, access);
             }
             if *op == X86StringOp::Load {
-                update("rax", access);
+                update(acc, access);
             } else if op.reads_accumulator() {
-                access.reads.insert(register("rax"));
+                access.reads.insert(register(acc));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -2679,16 +2687,19 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::Count,
+                address_bits: 64,
             },
             Effect::X86String {
                 op: X86StringOp::Scan,
                 element_bits: 8,
                 repeat: X86Repeat::WhileNotEqual,
+                address_bits: 64,
             },
             Effect::X86String {
                 op: X86StringOp::Load,
                 element_bits: 32,
                 repeat: X86Repeat::None,
+                address_bits: 64,
             },
             Effect::X86System {
                 op: X86SystemOp::Cpuid,
@@ -2731,6 +2742,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                address_bits: 64,
             },
         ];
         let result = build_ssa(&function(vec![block(0, &[], effects)]));
@@ -2793,6 +2805,7 @@ mod tests {
                 op: X86StringOp::Move,
                 element_bits: 8,
                 repeat: X86Repeat::WhileEqual,
+                address_bits: 64,
             }],
         )]));
         assert!(invalid.issues.contains(&SsaIssue::SourceSchema));

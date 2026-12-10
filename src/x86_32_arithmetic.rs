@@ -1,4 +1,4 @@
-//! Carry arithmetic and legacy scalar shifts for 32-bit x86.
+//! Carry arithmetic, shifts, rotates, and double shifts for 32-bit x86.
 
 use iced_x86::Mnemonic;
 
@@ -8,13 +8,19 @@ use super::{
     read,
 };
 
-pub(super) fn lift(operands: Operands<'_>) -> Option<Vec<Effect>> {
+pub(super) fn lift(operands: Operands<'_>, extended: bool) -> Option<Vec<Effect>> {
     match operands.instruction.mnemonic() {
         Mnemonic::Adc => lift_with_carry(operands, BinaryOp::Add, FlagRule::X86AddCarry),
         Mnemonic::Sbb => lift_with_carry(operands, BinaryOp::Subtract, FlagRule::X86SubtractBorrow),
         Mnemonic::Shl | Mnemonic::Sal => lift_shift(operands, BinaryOp::X86ShiftLeft),
         Mnemonic::Shr => lift_shift(operands, BinaryOp::X86ShiftRight),
         Mnemonic::Sar => lift_shift(operands, BinaryOp::X86ShiftArithmeticRight),
+        Mnemonic::Rol if extended => lift_rotate(operands, BinaryOp::RotateLeft),
+        Mnemonic::Ror if extended => lift_rotate(operands, BinaryOp::RotateRight),
+        Mnemonic::Rcl if extended => lift_rotate_carry(operands, true),
+        Mnemonic::Rcr if extended => lift_rotate_carry(operands, false),
+        Mnemonic::Shld if extended => lift_double_shift(operands, true),
+        Mnemonic::Shrd if extended => lift_double_shift(operands, false),
         _ => None,
     }
 }
@@ -25,18 +31,28 @@ fn lift_with_carry(operands: Operands<'_>, op: BinaryOp, rule: FlagRule) -> Opti
     Some(carry_arithmetic(destination, right, op, rule))
 }
 
-fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
-    let destination = operands.location(0)?;
-    let count = operands.value(1, 8)?;
+fn shift_count(
+    operands: Operands<'_>,
+    operand: u32,
+    destination: &Location,
+) -> Option<(Value, Option<u64>)> {
+    let count = operands.value(operand, 8)?;
     let constant_count = match &count {
         Value::Constant { value, .. } => Some(value & 31),
         _ => None,
     };
-    let is_memory = matches!(destination, Location::Memory { .. });
     // The IR cannot express a memory write conditional on the masked count.
-    if is_memory && constant_count.is_none_or(|count| count == 0) {
+    if matches!(destination, Location::Memory { .. })
+        && constant_count.is_none_or(|count| count == 0)
+    {
         return None;
     }
+    Some((count, constant_count))
+}
+
+fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    let destination = operands.location(0)?;
+    let (count, constant_count) = shift_count(operands, 1, &destination)?;
     if constant_count == Some(0) {
         return Some(vec![Effect::Nop]);
     }
@@ -50,6 +66,60 @@ fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
     ))
 }
 
+fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    if operands.instruction.op_count() != 2 {
+        return None;
+    }
+    let destination = operands.location(0)?;
+    let (count, constant_count) = shift_count(operands, 1, &destination)?;
+    if constant_count == Some(0) {
+        return Some(vec![Effect::Nop]);
+    }
+    let value = read(destination.clone());
+    Some(arithmetic_effects32(
+        destination,
+        op,
+        value,
+        count,
+        Some(FlagRule::X86Rotate),
+    ))
+}
+
+fn lift_rotate_carry(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> {
+    if operands.instruction.op_count() != 2 {
+        return None;
+    }
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    let (count, _) = shift_count(operands, 1, &destination)?;
+    Some(vec![Effect::X86RotateCarry {
+        destination,
+        count,
+        left,
+        bits,
+    }])
+}
+
+fn lift_double_shift(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> {
+    if operands.instruction.op_count() != 3 {
+        return None;
+    }
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    if !matches!(bits, 16 | 32) {
+        return None;
+    }
+    let source = operands.value(1, bits)?;
+    let (count, _) = shift_count(operands, 2, &destination)?;
+    Some(vec![Effect::X86DoubleShift {
+        destination,
+        source,
+        count: Box::new(count),
+        left,
+        bits,
+    }])
+}
+
 #[cfg(test)]
 mod tests {
     use iced_x86::{Decoder, DecoderOptions};
@@ -59,10 +129,13 @@ mod tests {
     use super::*;
 
     fn effects(bytes: &[u8]) -> Option<Vec<Effect>> {
-        lift(Operands {
-            instruction: &Decoder::new(32, bytes, DecoderOptions::NONE).decode(),
-            model_segments: false,
-        })
+        lift(
+            Operands {
+                instruction: &Decoder::new(32, bytes, DecoderOptions::NONE).decode(),
+                model_segments: false,
+            },
+            true,
+        )
     }
 
     #[test]
@@ -158,5 +231,55 @@ mod tests {
                 ] if *value_op == expected_op && *op == expected_op && *bits == expected_bits
             ));
         }
+    }
+
+    #[test]
+    fn rotates_and_double_shifts_use_five_count_bits() {
+        assert_eq!(effects(&[0xc0, 0xc0, 32]).unwrap(), vec![Effect::Nop]); // rol al, 32
+        assert!(effects(&[0xc0, 0x00, 32]).is_none()); // rol byte ptr [eax], 32
+        assert!(effects(&[0xd3, 0x00]).is_none()); // rol [eax], cl
+        for (bytes, expected_op, expected_bits) in [
+            (&[0xc0, 0xc0, 3][..], BinaryOp::RotateLeft, 8), // rol al, 3
+            (&[0xc1, 0xc8, 13][..], BinaryOp::RotateRight, 32), // ror eax, 13
+            (&[0x66, 0xd3, 0xc1][..], BinaryOp::RotateLeft, 16), // rol cx, cl
+            (&[0xd1, 0x08][..], BinaryOp::RotateRight, 32),  // ror dword ptr [eax], 1
+        ] {
+            let effects = effects(bytes).unwrap();
+            assert!(matches!(
+                effects.as_slice(),
+                [
+                    Effect::Write { value: Value::Binary { op: value_op, .. }, .. },
+                    Effect::Flags { op, rule: FlagRule::X86Rotate, bits, .. },
+                ] if *value_op == expected_op && *op == expected_op && *bits == expected_bits
+            ));
+        }
+
+        for (bytes, expected_left, expected_bits) in [
+            (&[0xd0, 0xd0][..], true, 8),        // rcl al, 1
+            (&[0xc1, 0xd8, 5][..], false, 32),   // rcr eax, 5
+            (&[0x66, 0xd3, 0xd2][..], true, 16), // rcl dx, cl
+        ] {
+            let effects = effects(bytes).unwrap();
+            assert!(matches!(
+                effects.as_slice(),
+                [Effect::X86RotateCarry { left, bits, .. }]
+                    if *left == expected_left && *bits == expected_bits
+            ));
+        }
+        assert!(effects(&[0xd3, 0x10]).is_none()); // rcl dword ptr [eax], cl
+
+        for (bytes, expected_left, expected_bits) in [
+            (&[0x0f, 0xa4, 0xd0, 4][..], true, 32), // shld eax, edx, 4
+            (&[0x0f, 0xad, 0xd0][..], false, 32),   // shrd eax, edx, cl
+            (&[0x66, 0x0f, 0xac, 0xd0, 3][..], false, 16), // shrd ax, dx, 3
+        ] {
+            let effects = effects(bytes).unwrap();
+            assert!(matches!(
+                effects.as_slice(),
+                [Effect::X86DoubleShift { left, bits, .. }]
+                    if *left == expected_left && *bits == expected_bits
+            ));
+        }
+        assert!(effects(&[0x0f, 0xa5, 0x10]).is_none()); // shld [eax], edx, cl
     }
 }

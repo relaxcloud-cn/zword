@@ -841,6 +841,7 @@ fn lift_string(instruction: &Instruction, op: X86StringOp, element_bits: u16) ->
         op,
         element_bits,
         repeat,
+        address_bits: 64,
     })
 }
 
@@ -1959,6 +1960,7 @@ mod tests {
                 op: X86StringOp::Store,
                 element_bits: 8,
                 repeat: X86Repeat::None,
+                address_bits: 64,
             }]
         );
     }

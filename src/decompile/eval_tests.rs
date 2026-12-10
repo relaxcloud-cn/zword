@@ -1689,6 +1689,7 @@ fn unmodeled_state_is_poison_and_stops_the_trace_where_it_decides() {
             op: crate::ir::X86StringOp::Move,
             element_bits: 8,
             repeat: crate::ir::X86Repeat::Count,
+            address_bits: 64,
         }],
     )]);
     assert_eq!(
@@ -1999,6 +2000,7 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Store,
             element_bits: 8,
             repeat: X86Repeat::Count,
+            address_bits: 64,
         }]),
     ]);
     assert_eq!(
@@ -2031,11 +2033,40 @@ fn repeated_string_instructions_run_to_completion() {
             op: X86StringOp::Compare,
             element_bits: 8,
             repeat: X86Repeat::WhileEqual,
+            address_bits: 64,
         }]),
     ]);
     assert_eq!(trace.machine.register("rcx"), Some(1));
     assert_eq!(trace.machine.register("rsi"), Some(0x3003));
     assert_eq!((flags_of(&trace).zf, flags_of(&trace).cf), (F, T));
+    // 32-bit REP STOSD uses EDI, ECX and EAX.
+    let trace32 = run_program(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        exact(vec![write(
+            register("edi", 0, 32),
+            constant(0x2000, 32),
+            false,
+        )]),
+        exact(vec![write(register("ecx", 0, 32), constant(2, 32), false)]),
+        exact(vec![write(
+            register("eax", 0, 32),
+            constant(0x1122_3344, 32),
+            false,
+        )]),
+        exact(vec![Effect::X86String {
+            op: X86StringOp::Store,
+            element_bits: 32,
+            repeat: X86Repeat::Count,
+            address_bits: 32,
+        }]),
+    ]);
+    assert_eq!(trace32.machine.load(0x2000, 32), Some(0x1122_3344));
+    assert_eq!(trace32.machine.load(0x2004, 32), Some(0x1122_3344));
+    assert_eq!(trace32.machine.register("edi"), Some(0x2008));
+    assert_eq!(trace32.machine.register("ecx"), Some(0));
 }
 
 #[test]

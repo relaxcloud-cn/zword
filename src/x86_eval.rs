@@ -430,22 +430,33 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
-            } => self.string(after, *op, *element_bits, *repeat),
+                address_bits,
+            } => self.string(after, *op, *element_bits, *repeat, *address_bits),
             other => panic!("effect is not evaluated: {other:?}"),
         }
     }
 
-    fn string(&self, after: &mut Machine, op: X86StringOp, bits: u16, repeat: X86Repeat) {
+    fn string(
+        &self,
+        after: &mut Machine,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        address_bits: u16,
+    ) {
+        let (src_reg, dst_reg, cnt_reg, acc_reg) =
+            crate::ir::x86_string_registers(address_bits).expect("supported string address width");
+        let addr_mask = mask(address_bits);
         let bytes = u64::from(bits / 8);
         let step = if self.flags.df.expect("defined DF") {
             bytes.wrapping_neg()
         } else {
             bytes
         };
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let accumulator = self.register("rax") & mask(bits);
+        let mut rsi = self.register(src_reg) & addr_mask;
+        let mut rdi = self.register(dst_reg) & addr_mask;
+        let mut rcx = self.register(cnt_reg) & addr_mask;
+        let accumulator = self.register(acc_reg) & mask(bits);
         loop {
             if repeat != X86Repeat::None && rcx == 0 {
                 break;
@@ -462,9 +473,9 @@ impl Machine {
                     let rax = if bits == 32 {
                         element
                     } else {
-                        (after.register("rax") & !mask(bits)) | element
+                        (after.register(acc_reg) & !mask(bits)) | element
                     };
-                    after.registers.insert("rax".to_owned(), rax);
+                    after.registers.insert(acc_reg.to_owned(), rax);
                 }
                 X86StringOp::Compare => {
                     let flags =
@@ -476,15 +487,15 @@ impl Machine {
                 }
             }
             if op.reads_source_index() {
-                rsi = rsi.wrapping_add(step);
+                rsi = rsi.wrapping_add(step) & addr_mask;
             }
             if op.reads_destination_index() {
-                rdi = rdi.wrapping_add(step);
+                rdi = rdi.wrapping_add(step) & addr_mask;
             }
             if repeat == X86Repeat::None {
                 break;
             }
-            rcx = rcx.wrapping_sub(1);
+            rcx = rcx.wrapping_sub(1) & addr_mask;
             let zero = after.flags.zf;
             if (repeat == X86Repeat::WhileEqual && zero == Some(false))
                 || (repeat == X86Repeat::WhileNotEqual && zero == Some(true))
@@ -493,13 +504,13 @@ impl Machine {
             }
         }
         if op.reads_source_index() {
-            after.registers.insert("rsi".to_owned(), rsi);
+            after.registers.insert(src_reg.to_owned(), rsi);
         }
         if op.reads_destination_index() {
-            after.registers.insert("rdi".to_owned(), rdi);
+            after.registers.insert(dst_reg.to_owned(), rdi);
         }
         if repeat != X86Repeat::None {
-            after.registers.insert("rcx".to_owned(), rcx);
+            after.registers.insert(cnt_reg.to_owned(), rcx);
         }
     }
 
