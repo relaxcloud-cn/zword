@@ -1959,6 +1959,26 @@ impl X86Repeat {
     }
 }
 
+pub(crate) fn default_x86_string_address_bits() -> u16 {
+    64
+}
+
+pub(crate) fn is_x86_string_default_address_bits(bits: &u16) -> bool {
+    *bits == 64
+}
+
+/// Source index, destination index, repeat count, and accumulator register roots
+/// for an [`Effect::X86String`] at the given address width (32 or 64).
+pub(crate) fn x86_string_registers(
+    address_bits: u16,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match address_bits {
+        64 => Some(("rsi", "rdi", "rcx", "rax")),
+        32 => Some(("esi", "edi", "ecx", "eax")),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum X86SystemOp {
@@ -2770,19 +2790,25 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         zero_flag: Option<bool>,
     },
-    /// A string instruction with 64-bit addressing, run to completion.
+    /// A string instruction with 64-bit or 32-bit addressing, run to completion.
     /// Each iteration transfers or compares one element and then moves
     /// every index register it uses by the element size, upward when DF is
     /// clear and downward when DF is set. Repeat forms run zero iterations
-    /// when RCX is zero. Compare and scan set CF, OF, SF, ZF, AF and PF as
-    /// CMP of the first operand listed in `X86StringOp` with the second,
-    /// from the last iteration; zero iterations preserve the flags. A
-    /// 32-bit load clears the upper half of RAX. Faults and interruption
-    /// between iterations are outside this successful-execution model.
+    /// when RCX (or ECX when `address_bits == 32`) is zero. Compare and scan
+    /// set CF, OF, SF, ZF, AF and PF as CMP of the first operand listed in
+    /// `X86StringOp` with the second, from the last iteration; zero iterations
+    /// preserve the flags. A 32-bit load clears the upper half of RAX when
+    /// `address_bits == 64`. Faults and interruption between iterations are
+    /// outside this successful-execution model.
     X86String {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        #[serde(
+            default = "default_x86_string_address_bits",
+            skip_serializing_if = "is_x86_string_default_address_bits"
+        )]
+        address_bits: u16,
     },
     X86System {
         op: X86SystemOp,

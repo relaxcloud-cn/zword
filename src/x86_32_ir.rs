@@ -9,8 +9,8 @@ use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_SEGMENT_IR_SCHEMA_VERSION,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86BitUpdate, X86Flag, X86Repeat, X86StringOp, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -51,10 +51,34 @@ pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> In
 }
 
 fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix()
-        || instruction.has_rep_prefix()
-        || instruction.has_repne_prefix()
-    {
+    if instruction.has_lock_prefix() {
+        return unsupported("atomic or repeat prefix semantics are not modeled");
+    }
+    if let Some((op, element_bits)) = string_operation32(instruction.code()) {
+        if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+            && let Some(effect) = lift_string32(instruction, op, element_bits)
+        {
+            return (LiftStatus::Exact, vec![effect]);
+        }
+        return if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
+            unsupported("atomic or repeat prefix semantics are not modeled")
+        } else {
+            unsupported("instruction or operand form is not modeled for 32-bit x86")
+        };
+    }
+    if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
+        // `rep ret` (0xf3 0xc3) is a branch-predictor padding form emitted by
+        // GCC/MinGW whose execution semantics are identical to plain `ret`.
+        if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+            && instruction.has_rep_prefix()
+            && !instruction.has_repne_prefix()
+            && instruction.code() == Code::Retnd
+        {
+            return (
+                LiftStatus::Exact,
+                vec![Effect::Return { stack_pop_bytes: 0 }],
+            );
+        }
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
     let operands = Operands {
@@ -154,7 +178,9 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         Mnemonic::And => lift_binary(operands, BinaryOp::And, FlagRule::X86Logic, true),
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
-        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => lift_integer(operands),
+        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => {
+            lift_integer(operands, schema_version)
+        }
         _ => None,
     };
     match effects {
@@ -163,7 +189,7 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
     }
 }
 
-fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
+fn lift_integer(operands: Operands<'_>, schema_version: u32) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     use Mnemonic::*;
     match instruction.mnemonic() {
@@ -171,6 +197,10 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Imul => lift_imul(operands),
         Xchg => lift_xchg(operands),
         Bsf | Bsr => lift_bit_scan(operands),
+        Bswap | Movbe if schema_version >= I386_ABI_IR_SCHEMA_VERSION => lift_byte_order(operands),
+        Clc | Stc | Cmc | Cld | Std if schema_version >= I386_ABI_IR_SCHEMA_VERSION => {
+            lift_flag_update(operands)
+        }
         Cbw => lift_sign_extension(Register::AL, Register::AX),
         Cwde => lift_sign_extension(Register::AX, Register::EAX),
         Cwd => lift_sign_extension(Register::AX, Register::DX),
@@ -179,7 +209,7 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         | Setl | Setge | Setle | Setg => lift_conditional(operands, true),
         Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
         | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => lift_conditional(operands, false),
-        _ => arithmetic::lift(operands),
+        _ => arithmetic::lift(operands, schema_version >= I386_ABI_IR_SCHEMA_VERSION),
     }
 }
 
@@ -261,6 +291,92 @@ fn lift_bit_scan(operands: Operands<'_>) -> Option<Vec<Effect>> {
         destination,
         source,
     }])
+}
+
+fn lift_byte_order(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let source_operand = match operands.instruction.code() {
+        Code::Bswap_r16 => return None,
+        Code::Bswap_r32 => 0,
+        Code::Movbe_r16_m16 | Code::Movbe_r32_m32 | Code::Movbe_m16_r16 | Code::Movbe_m32_r32 => 1,
+        _ => return None,
+    };
+    let destination = operands.location(0)?;
+    let bits = location_bits(&destination);
+    let value = operands.value(source_operand, bits)?;
+    Some(vec![write(
+        destination,
+        Value::ByteSwap {
+            value: Box::new(value),
+            bits,
+            lane_bits: bits,
+        },
+    )])
+}
+
+fn lift_flag_update(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let (flag, update) = match operands.instruction.mnemonic() {
+        Mnemonic::Clc => (X86Flag::Carry, X86BitUpdate::Reset),
+        Mnemonic::Stc => (X86Flag::Carry, X86BitUpdate::Set),
+        Mnemonic::Cmc => (X86Flag::Carry, X86BitUpdate::Complement),
+        Mnemonic::Cld => (X86Flag::Direction, X86BitUpdate::Reset),
+        Mnemonic::Std => (X86Flag::Direction, X86BitUpdate::Set),
+        _ => return None,
+    };
+    Some(vec![Effect::X86FlagUpdate { flag, update }])
+}
+
+fn string_operation32(code: Code) -> Option<(X86StringOp, u16)> {
+    use Code::*;
+    use X86StringOp::*;
+    Some(match code {
+        Movsb_m8_m8 => (Move, 8),
+        Movsw_m16_m16 => (Move, 16),
+        Movsd_m32_m32 => (Move, 32),
+        Stosb_m8_AL => (Store, 8),
+        Stosw_m16_AX => (Store, 16),
+        Stosd_m32_EAX => (Store, 32),
+        Lodsb_AL_m8 => (Load, 8),
+        Lodsw_AX_m16 => (Load, 16),
+        Lodsd_EAX_m32 => (Load, 32),
+        Cmpsb_m8_m8 => (Compare, 8),
+        Cmpsw_m16_m16 => (Compare, 16),
+        Cmpsd_m32_m32 => (Compare, 32),
+        Scasb_AL_m8 => (Scan, 8),
+        Scasw_AX_m16 => (Scan, 16),
+        Scasd_EAX_m32 => (Scan, 32),
+        _ => return None,
+    })
+}
+
+fn lift_string32(instruction: &Instruction, op: X86StringOp, element_bits: u16) -> Option<Effect> {
+    // Only 32-bit index registers and flat segments are modeled.
+    for operand in 0..instruction.op_count() {
+        if !matches!(
+            instruction.op_kind(operand),
+            OpKind::Register | OpKind::MemorySegESI | OpKind::MemoryESEDI
+        ) {
+            return None;
+        }
+    }
+    if op.reads_source_index()
+        && matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+    {
+        return None;
+    }
+    let repeat = match (instruction.has_rep_prefix(), instruction.has_repne_prefix()) {
+        (false, false) => X86Repeat::None,
+        (true, false) if op.compares() => X86Repeat::WhileEqual,
+        (true, false) => X86Repeat::Count,
+        (false, true) if op.compares() => X86Repeat::WhileNotEqual,
+        // REPNE is reserved for moves, stores and loads.
+        _ => return None,
+    };
+    Some(Effect::X86String {
+        op,
+        element_bits,
+        repeat,
+        address_bits: 32,
+    })
 }
 
 fn lift_sign_extension(low: Register, high: Register) -> Option<Vec<Effect>> {
@@ -845,5 +961,90 @@ mod tests {
             branch.effects.as_slice(),
             [Effect::Opaque { reason }] if reason == "branch target is not modeled"
         ));
+    }
+
+    #[test]
+    fn byte_order_and_flag_updates_lift_for_32_bit_x86() {
+        let bswap32 = lift_hex_for_schema("0fc8", I386_ABI_IR_SCHEMA_VERSION); // bswap eax
+        assert_eq!(bswap32.status, LiftStatus::Exact);
+        assert!(matches!(
+            bswap32.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::ByteSwap { bits: 32, lane_bits: 32, .. },
+                zero_extend_upper: false,
+            }] if slice.root == "eax" && slice.low_bit == 0 && slice.bits == 32
+        ));
+        assert_eq!(lift_hex("0fc8").status, LiftStatus::Opaque); // legacy schema stays opaque
+        assert_eq!(
+            lift_hex_for_schema("660fc8", I386_ABI_IR_SCHEMA_VERSION).status,
+            LiftStatus::Opaque
+        ); // bswap ax (undefined)
+
+        let movbe32 = lift_hex_for_schema("0f38f008", I386_ABI_IR_SCHEMA_VERSION); // movbe ecx, dword ptr [eax]
+        assert_eq!(movbe32.status, LiftStatus::Exact);
+        assert!(matches!(
+            movbe32.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::ByteSwap { bits: 32, lane_bits: 32, .. },
+                zero_extend_upper: false,
+            }] if slice.root == "ecx"
+        ));
+
+        let cld = lift_hex_for_schema("fc", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(cld.status, LiftStatus::Exact);
+        assert_eq!(
+            cld.effects,
+            vec![Effect::X86FlagUpdate {
+                flag: X86Flag::Direction,
+                update: X86BitUpdate::Reset,
+            }]
+        );
+    }
+
+    #[test]
+    fn repeated_string_instructions_and_rep_ret_lift_for_32_bit_x86() {
+        for (bytes, expected_op, expected_bits, expected_repeat) in [
+            ("f3a4", X86StringOp::Move, 8, X86Repeat::Count), // rep movsb
+            ("f3a5", X86StringOp::Move, 32, X86Repeat::Count), // rep movsd
+            ("f3aa", X86StringOp::Store, 8, X86Repeat::Count), // rep stosb
+            ("f3ab", X86StringOp::Store, 32, X86Repeat::Count), // rep stosd
+            ("ac", X86StringOp::Load, 8, X86Repeat::None),    // lodsb
+            ("f3a6", X86StringOp::Compare, 8, X86Repeat::WhileEqual), // repe cmpsb
+            ("f2ae", X86StringOp::Scan, 8, X86Repeat::WhileNotEqual), // repne scasb
+        ] {
+            let lifted = lift_hex_for_schema(bytes, I386_ABI_IR_SCHEMA_VERSION);
+            assert_eq!(lifted.status, LiftStatus::Exact, "{bytes}");
+            assert_eq!(
+                lifted.effects,
+                vec![Effect::X86String {
+                    op: expected_op,
+                    element_bits: expected_bits,
+                    repeat: expected_repeat,
+                    address_bits: 32,
+                }],
+                "{bytes}"
+            );
+            assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes} legacy");
+        }
+        // FS-prefixed movsb and 16-bit address-size override remain opaque.
+        assert_eq!(
+            lift_hex_for_schema("f364a4", I386_ABI_IR_SCHEMA_VERSION).status,
+            LiftStatus::Opaque
+        );
+        assert_eq!(
+            lift_hex_for_schema("67f3ab", I386_ABI_IR_SCHEMA_VERSION).status,
+            LiftStatus::Opaque
+        );
+        // REPNE on stosd is reserved and remains opaque.
+        assert_eq!(
+            lift_hex_for_schema("f2ab", I386_ABI_IR_SCHEMA_VERSION).status,
+            LiftStatus::Opaque
+        );
+        // `rep ret` lifts as plain `ret`.
+        let rep_ret = lift_hex_for_schema("f3c3", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(rep_ret.status, LiftStatus::Exact);
+        assert_eq!(rep_ret.effects, vec![Effect::Return { stack_pop_bytes: 0 }]);
     }
 }

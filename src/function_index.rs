@@ -1170,7 +1170,8 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
                 declared = declared.or(declared_size.filter(|&size| size != 0));
             }
             CandidateEvidence::ElfLifecycle { .. }
-            | CandidateEvidence::ElfLifecycleTailJump { .. } => bits |= evidence::LIFECYCLE,
+            | CandidateEvidence::ElfLifecycleTailJump { .. }
+            | CandidateEvidence::PeTlsCallback { .. } => bits |= evidence::LIFECYCLE,
             CandidateEvidence::MachoFunctionStarts => bits |= evidence::FUNCTION_STARTS,
             CandidateEvidence::MachoSymbol { .. } => bits |= evidence::SYMBOL,
             CandidateEvidence::MachoObjcMetadata => bits |= evidence::OBJC_METADATA,

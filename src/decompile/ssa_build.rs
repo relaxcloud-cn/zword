@@ -3255,8 +3255,16 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             op,
             element_bits,
             repeat,
+            address_bits,
         } => {
-            if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
+            let Some((src, dst, count, acc)) = crate::ir::x86_string_registers(*address_bits)
+            else {
+                return Err(Stop::Malformed);
+            };
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || *element_bits > *address_bits
+                || !repeat.valid_for(*op)
+            {
                 return Err(Stop::Malformed);
             }
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
@@ -3269,18 +3277,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(src, &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(dst, &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(count, &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(acc, &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(acc));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -4906,7 +4914,11 @@ impl<'a> Builder<'a> {
             // so under the assumed convention the call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::I386(_)
+                )
             ) && !restarts
                 && self.vars.list[var].variable == Variable::DirectionFlag
             {

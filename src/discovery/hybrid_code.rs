@@ -251,6 +251,20 @@ fn seed(state: &mut Traversal<'_>, image: &Image, hybrid: &PeHybrid, limit: usiz
             );
         }
     }
+    if let Ok(callbacks) = image.pe_tls_callbacks(limit) {
+        for (index, address) in callbacks {
+            state.candidate(
+                address,
+                CandidateConfidence::RuntimeTable,
+                CandidateEvidence::PeTlsCallback { index },
+            );
+            if let Some(candidate) = state.candidates.get_mut(&address)
+                && candidate.name.is_none()
+            {
+                candidate.name = Some(format!("tls_callback_{index}"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
