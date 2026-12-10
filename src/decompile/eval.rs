@@ -1971,7 +1971,10 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
-            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat)?,
+                address_bits,
+            } => {
+                self.stage_x86_string(staged, index, *op, *element_bits, *repeat, *address_bits)?
+            }
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -3078,23 +3081,30 @@ impl Machine {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        address_bits: u16,
     ) -> Result<(), Unmodeled> {
-        if !matches!(element_bits, 8 | 16 | 32 | 64) {
+        let Some((src_reg, dst_reg, cnt_reg, acc_reg)) =
+            crate::ir::x86_string_registers(address_bits)
+        else {
+            return unmodeled("string address width");
+        };
+        if !matches!(element_bits, 8 | 16 | 32 | 64) || element_bits > address_bits {
             return unmodeled("string element width");
         }
+        let addr_mask = mask(address_bits);
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let mut rax = self.register("rax");
+        let mut rsi = self.register(src_reg).map(|v| v & addr_mask);
+        let mut rdi = self.register(dst_reg).map(|v| v & addr_mask);
+        let mut rcx = self.register(cnt_reg).map(|v| v & addr_mask);
+        let mut rax = self.register(acc_reg).map(|v| v & addr_mask);
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
         let load = |written: &HashMap<u64, Option<u8>>, address: Scalar| -> Scalar {
-            let address = address? as u64;
+            let address = (address? & addr_mask) as u64;
             let mut value = 0u128;
             for index in 0..u64::from(element_bits / 8) {
-                let at = address.wrapping_add(index);
+                let at = (u128::from(address).wrapping_add(u128::from(index)) & addr_mask) as u64;
                 let byte = match written.get(&at) {
                     Some(byte) => (*byte)?,
                     None => self.load(at, 8)? as u8,
@@ -3128,9 +3138,9 @@ impl Machine {
         let advance = |index: Scalar| {
             index.map(|index| {
                 if direction == 0 {
-                    index.wrapping_add(step) & mask(64)
+                    index.wrapping_add(step) & addr_mask
                 } else {
-                    index.wrapping_sub(step) & mask(64)
+                    index.wrapping_sub(step) & addr_mask
                 }
             })
         };
@@ -3146,7 +3156,7 @@ impl Machine {
                     let value = load(&written, rsi);
                     let at = rdi.expect("checked") as u64;
                     for (address, byte) in store_bytes(at, element_bits, value) {
-                        written.insert(address, byte);
+                        written.insert((u128::from(address) & addr_mask) as u64, byte);
                     }
                     order.push((at, element_bits, value));
                 }
@@ -3157,7 +3167,7 @@ impl Machine {
                     };
                     let value = rax.map(|rax| rax & mask(element_bits));
                     for (address, byte) in store_bytes(at as u64, element_bits, value) {
-                        written.insert(address, byte);
+                        written.insert((u128::from(address) & addr_mask) as u64, byte);
                     }
                     order.push((at as u64, element_bits, value));
                 }
@@ -3205,7 +3215,7 @@ impl Machine {
                 rdi = advance(rdi);
             }
             if repeat != X86Repeat::None {
-                rcx = rcx.map(|count| count - 1);
+                rcx = rcx.map(|count| count.wrapping_sub(1) & addr_mask);
                 let stop = match repeat {
                     X86Repeat::WhileEqual => flags.zf.map(|zf| !zf),
                     X86Repeat::WhileNotEqual => flags.zf,
@@ -3224,22 +3234,22 @@ impl Machine {
         let register = |root: &str| RegisterSlice {
             root: root.into(),
             low_bit: 0,
-            bits: 64,
+            bits: address_bits as u8,
         };
         for (at, bits, value) in order {
             self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
         }
         if op.reads_source_index() {
-            self.stage_register(staged, effect, &register("rsi"), rsi, false)?;
+            self.stage_register(staged, effect, &register(src_reg), rsi, false)?;
         }
         if op.reads_destination_index() {
-            self.stage_register(staged, effect, &register("rdi"), rdi, false)?;
+            self.stage_register(staged, effect, &register(dst_reg), rdi, false)?;
         }
         if repeat != X86Repeat::None {
-            self.stage_register(staged, effect, &register("rcx"), rcx, false)?;
+            self.stage_register(staged, effect, &register(cnt_reg), rcx, false)?;
         }
         if op == X86StringOp::Load {
-            self.stage_register(staged, effect, &register("rax"), rax, false)?;
+            self.stage_register(staged, effect, &register(acc_reg), rax, false)?;
         }
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);

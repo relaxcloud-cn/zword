@@ -3496,6 +3496,101 @@ impl Image {
         Ok((entries, count > rows))
     }
 
+    /// Executable callbacks declared in a PE32 or PE32+ image's TLS directory
+    /// (`IMAGE_DIRECTORY_ENTRY_TLS`, null-terminated `AddressOfCallBacks`
+    /// pointer array), returned as `(index, virtual_address)`.
+    pub(crate) fn pe_tls_callbacks(&self, limit: usize) -> Result<Vec<(usize, u64)>> {
+        const MAX_TLS_CALLBACKS: usize = 64;
+        if self.info.format != "pe" {
+            return Ok(Vec::new());
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let endian = object::LittleEndian;
+        let (image_base, sections, tls_rva, width) = match object::File::parse(&bounded)? {
+            object::File::Pe32(image) => {
+                let Some(tls) = image
+                    .data_directories()
+                    .get(pe::IMAGE_DIRECTORY_ENTRY_TLS)
+                    .filter(|dir| dir.virtual_address.get(endian) != 0)
+                else {
+                    return Ok(Vec::new());
+                };
+                (
+                    u64::from(image.nt_headers().optional_header.image_base.get(endian)),
+                    image.section_table(),
+                    tls.virtual_address.get(endian),
+                    4usize,
+                )
+            }
+            object::File::Pe64(image) => {
+                let Some(tls) = image
+                    .data_directories()
+                    .get(pe::IMAGE_DIRECTORY_ENTRY_TLS)
+                    .filter(|dir| dir.virtual_address.get(endian) != 0)
+                else {
+                    return Ok(Vec::new());
+                };
+                (
+                    image.nt_headers().optional_header.image_base.get(endian),
+                    image.section_table(),
+                    tls.virtual_address.get(endian),
+                    8usize,
+                )
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let dir_bytes = sections
+            .pe_data_at(&bounded, tls_rva)
+            .context("PE TLS directory outside section data")?;
+        let dir_size = if width == 8 { 40 } else { 24 };
+        if dir_bytes.len() < dir_size {
+            return Ok(Vec::new());
+        }
+        let read_ptr = |slice: &[u8], offset: usize| -> Option<u64> {
+            let chunk = slice.get(offset..offset + width)?;
+            Some(if width == 8 {
+                u64::from_le_bytes(chunk.try_into().ok()?)
+            } else {
+                u64::from(u32::from_le_bytes(chunk.try_into().ok()?))
+            })
+        };
+        // AddressOfCallBacks is the 4th pointer field in IMAGE_TLS_DIRECTORY{32,64}.
+        let Some(callbacks_va) = read_ptr(dir_bytes, 3 * width) else {
+            return Ok(Vec::new());
+        };
+        if callbacks_va == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(callbacks_rva) = callbacks_va
+            .checked_sub(image_base)
+            .and_then(|delta| u32::try_from(delta).ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(array) = sections.pe_data_at(&bounded, callbacks_rva) else {
+            return Ok(Vec::new());
+        };
+        let cap = limit.min(MAX_TLS_CALLBACKS);
+        let mut callbacks = Vec::new();
+        for index in 0..cap {
+            let Some(va) = read_ptr(array, index * width) else {
+                break;
+            };
+            if va == 0 {
+                break;
+            }
+            if mapped_file_offset(&self.info.segments, va, 1, true).is_some() {
+                callbacks.push((index, va));
+            }
+        }
+        Ok(callbacks)
+    }
+
     /// The ARM64X, ARM64EC or x86 CHPE metadata of a PE image, read once.
     /// `Ok(None)` for an ordinary image; `Err` when the image declares the
     /// metadata but it cannot be read.

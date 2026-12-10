@@ -197,6 +197,12 @@ pub enum CandidateEvidence {
     PeControlFlowGuard {
         table_entry_file_offset: u64,
     },
+    /// A callback listed in the PE TLS directory (`IMAGE_DIRECTORY_ENTRY_TLS`,
+    /// `AddressOfCallBacks`). The loader invokes each callback before the image
+    /// entry point.
+    PeTlsCallback {
+        index: usize,
+    },
     DirectCall {
         source: u64,
     },
@@ -1204,6 +1210,25 @@ fn discover_core(
                 "PE control-flow guard table discovery skipped: {error:#}"
             )),
         }
+        match image.pe_tls_callbacks(limits.max_candidates) {
+            Ok(callbacks) => {
+                for (index, address) in callbacks {
+                    state.candidate(
+                        address,
+                        CandidateConfidence::RuntimeTable,
+                        CandidateEvidence::PeTlsCallback { index },
+                    );
+                    if let Some(candidate) = state.candidates.get_mut(&address)
+                        && candidate.name.is_none()
+                    {
+                        candidate.name = Some(format!("tls_callback_{index}"));
+                    }
+                }
+            }
+            Err(error) => discovery
+                .warnings
+                .push(format!("PE TLS callback discovery skipped: {error:#}")),
+        }
         if let Some(go) = pe_go {
             state.add_go_functions(go, &mut discovery.warnings);
         }
@@ -1603,6 +1628,7 @@ fn attribute_extents(
                     | CandidateEvidence::PeExport { .. }
                     | CandidateEvidence::XbeExport { .. }
                     | CandidateEvidence::PeControlFlowGuard { .. }
+                    | CandidateEvidence::PeTlsCallback { .. }
             )
         })
     };
@@ -4929,5 +4955,101 @@ mod tests {
         // Four passes over the gap, each of 17 windows and the run behind
         // the padding.
         assert!(reads <= 4 * 32, "{reads} reads");
+    }
+
+    #[test]
+    fn discovers_pe32_tls_callbacks_as_named_runtime_table_candidates() {
+        // Minimal PE32 image with .text (RVA 0x1000) and .rdata (RVA 0x2000).
+        // Entry point is at 0x401000 (`ret`); two unreferenced TLS callbacks live
+        // at 0x401020 and 0x401030 (`xor eax, eax; ret`) and are listed only in
+        // IMAGE_DIRECTORY_ENTRY_TLS -> AddressOfCallBacks.
+        let mut bytes = vec![0u8; 0x600];
+        let base: u32 = 0x0040_0000;
+        let put16 =
+            |buf: &mut [u8], at: usize, v: u16| buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 =
+            |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        bytes[0..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF header at 0x84 (20 bytes)
+        put16(&mut bytes, 0x84, 0x014c); // IMAGE_FILE_MACHINE_I386
+        put16(&mut bytes, 0x86, 2); // NumberOfSections
+        put16(&mut bytes, 0x94, 0xe0); // SizeOfOptionalHeader (PE32 with 16 dirs)
+        put16(&mut bytes, 0x96, 0x0102); // EXECUTABLE_IMAGE | 32BIT_MACHINE
+        // Optional header PE32 at 0x98
+        put16(&mut bytes, 0x98, 0x010b); // PE32 magic
+        put32(&mut bytes, 0x98 + 0x10, 0x1000); // AddressOfEntryPoint
+        put32(&mut bytes, 0x98 + 0x14, 0x1000); // BaseOfCode
+        put32(&mut bytes, 0x98 + 0x1c, base); // ImageBase
+        put32(&mut bytes, 0x98 + 0x20, 0x1000); // SectionAlignment
+        put32(&mut bytes, 0x98 + 0x24, 0x200); // FileAlignment
+        put32(&mut bytes, 0x98 + 0x38, 0x3000); // SizeOfImage
+        put32(&mut bytes, 0x98 + 0x3c, 0x200); // SizeOfHeaders
+        put16(&mut bytes, 0x98 + 0x44, 3); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+        put32(&mut bytes, 0x98 + 0x5c, 16); // NumberOfRvaAndSizes
+        // DataDirectory[9] (TLS) at 0x98 + 0x60 + 9*8 = 0x140
+        put32(&mut bytes, 0x98 + 0x60 + 9 * 8, 0x2000); // TLS RVA
+        put32(&mut bytes, 0x98 + 0x60 + 9 * 8 + 4, 24); // TLS Size
+        // Section table at 0x98 + 0xe0 = 0x178
+        // .text (raw 0x200..0x400, RVA 0x1000)
+        bytes[0x178..0x17d].copy_from_slice(b".text");
+        put32(&mut bytes, 0x178 + 8, 0x200);
+        put32(&mut bytes, 0x178 + 12, 0x1000);
+        put32(&mut bytes, 0x178 + 16, 0x200);
+        put32(&mut bytes, 0x178 + 20, 0x200);
+        put32(&mut bytes, 0x178 + 36, 0x6000_0020); // CODE | EXECUTE | READ
+        // .rdata (raw 0x400..0x600, RVA 0x2000)
+        bytes[0x1a0..0x1a6].copy_from_slice(b".rdata");
+        put32(&mut bytes, 0x1a0 + 8, 0x200);
+        put32(&mut bytes, 0x1a0 + 12, 0x2000);
+        put32(&mut bytes, 0x1a0 + 16, 0x200);
+        put32(&mut bytes, 0x1a0 + 20, 0x400);
+        put32(&mut bytes, 0x1a0 + 36, 0x4000_0040); // INITIALIZED_DATA | READ
+        // .text code: entry at +0x00 (`ret`), int3 padding, tls_callback_0 at +0x20, tls_callback_1 at +0x30
+        bytes[0x200..0x400].fill(0xcc);
+        bytes[0x200] = 0xc3;
+        bytes[0x220..0x223].copy_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+        bytes[0x230..0x233].copy_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+        // .rdata: IMAGE_TLS_DIRECTORY32 at 0x400 (AddressOfCallBacks at +12 -> 0x402040)
+        put32(&mut bytes, 0x400 + 12, base + 0x2040);
+        // Callback array at 0x440: [0x401020, 0x401030, 0]
+        put32(&mut bytes, 0x440, base + 0x1020);
+        put32(&mut bytes, 0x444, base + 0x1030);
+        put32(&mut bytes, 0x448, 0);
+
+        let dir = std::env::temp_dir().join(format!("zword-pe32-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tls.exe");
+        std::fs::write(&path, &bytes).unwrap();
+        let image = Image::open(&path).unwrap();
+        let discovered = discover(
+            &image,
+            DiscoveryLimits {
+                max_scan_bytes: 0,
+                ..DiscoveryLimits::default()
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let cb0 = discovered
+            .candidates
+            .iter()
+            .find(|c| c.address == 0x40_1020)
+            .expect("tls_callback_0 discovered");
+        let cb1 = discovered
+            .candidates
+            .iter()
+            .find(|c| c.address == 0x40_1030)
+            .expect("tls_callback_1 discovered");
+        assert_eq!(cb0.name.as_deref(), Some("tls_callback_0"));
+        assert_eq!(cb1.name.as_deref(), Some("tls_callback_1"));
+        assert!(
+            cb0.evidence
+                .contains(&CandidateEvidence::PeTlsCallback { index: 0 })
+        );
+        assert!(
+            cb1.evidence
+                .contains(&CandidateEvidence::PeTlsCallback { index: 1 })
+        );
     }
 }

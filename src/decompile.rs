@@ -1359,7 +1359,8 @@ fn render_instructions(
                     op,
                     element_bits,
                     repeat,
-                } => expression.x86_string(*op, *element_bits, *repeat),
+                    address_bits,
+                } => expression.x86_string(*op, *element_bits, *repeat, *address_bits),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -1835,27 +1836,35 @@ impl Expression<'_> {
     /// Arguments are memory, then RSI, RDI, RCX and RAX when used, then the
     /// direction flag and, for a compare, the incoming arithmetic flags.
     /// Outputs follow the same register order, then memory and flags.
-    fn x86_string(&mut self, op: X86StringOp, bits: u16, repeat: X86Repeat) -> String {
+    fn x86_string(
+        &mut self,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        address_bits: u16,
+    ) -> String {
+        let (src, dst, count, acc) =
+            crate::ir::x86_string_registers(address_bits).unwrap_or(("rsi", "rdi", "rcx", "rax"));
         let register = |root: &str| Variable::Register { root: root.into() };
         let mut arguments = vec![self.read(&Variable::Memory)];
         let mut outputs = 0;
         if op.reads_source_index() {
-            arguments.push(self.read(&register("rsi")));
+            arguments.push(self.read(&register(src)));
             outputs += 1;
         }
         if op.reads_destination_index() {
-            arguments.push(self.read(&register("rdi")));
+            arguments.push(self.read(&register(dst)));
             outputs += 1;
         }
         if repeat != X86Repeat::None {
-            arguments.push(self.read(&register("rcx")));
+            arguments.push(self.read(&register(count)));
             outputs += 1;
         }
         if op == X86StringOp::Load {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(acc)));
             outputs += 1;
         } else if op.reads_accumulator() {
-            arguments.push(self.read(&register("rax")));
+            arguments.push(self.read(&register(acc)));
         }
         arguments.push(self.read(&Variable::DirectionFlag));
         if op.compares() {
